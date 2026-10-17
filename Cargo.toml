@@ -1,0 +1,18 @@
+[package]
+name = "orbital-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The Almadar host-side router: instance registry, bounded per-receiver mailboxes, envelope routing and down detection"
+
+[lib]
+doctest = false
+
+[dependencies]
+orbital-core-base = { path = "../orbital-core/crates/base" }
+orbital-core-runtime = { path = "../orbital-core/crates/runtime" }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
