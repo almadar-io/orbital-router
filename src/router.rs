@@ -287,14 +287,14 @@ impl Router {
             return true;
         };
         let mut payload = ValueMap::new();
-        payload.insert("instance".to_string(), Value::String(instance.to_string()));
+        payload.insert("instance".to_string(), Value::string(instance.to_string()));
         payload.insert(
             "reason".to_string(),
-            Value::String(reason.as_str().to_string()),
+            Value::string(reason.as_str().to_string()),
         );
         payload.insert(
             "causalId".to_string(),
-            causal_id.map_or(Value::Null, |id| Value::String(id.to_string())),
+            causal_id.map_or(Value::Null, |id| Value::string(id.to_string())),
         );
         let envelope = Envelope {
             id: envelope_id(
@@ -306,7 +306,7 @@ impl Router {
             from: router_ref(),
             to: supervisor,
             event: INSTANCE_DOWN.to_string(),
-            payload: Value::Object(payload),
+            payload: Value::object(payload),
             causal_id: causal_id.map_or_else(
                 || format!("{ROUTER_INSTANCE}#{instance}#{count}"),
                 str::to_string,
@@ -629,9 +629,9 @@ mod tests {
         assert_eq!(seen[0].event, INSTANCE_DOWN);
         assert_eq!(seen[0].to.orbital, "Sup");
         assert_eq!(seen[0].causal_id, "c9");
-        assert_eq!(field(&seen[0], "instance"), Value::String("web".into()));
-        assert_eq!(field(&seen[0], "reason"), Value::String("crashed".into()));
-        assert_eq!(field(&seen[0], "causalId"), Value::String("c9".into()));
+        assert_eq!(field(&seen[0], "instance"), Value::string("web"));
+        assert_eq!(field(&seen[0], "reason"), Value::string("crashed"));
+        assert_eq!(field(&seen[0], "causalId"), Value::string("c9"));
         drop(seen);
         assert_eq!(router.down_log().len(), 1);
     }
@@ -646,7 +646,7 @@ mod tests {
         assert_eq!(field(&seen[0], "causalId"), Value::Null);
         assert_eq!(
             field(&seen[0], "reason"),
-            Value::String("unreachable".into())
+            Value::string("unreachable")
         );
     }
 
@@ -694,8 +694,8 @@ mod tests {
         assert_eq!(seen.len(), 2);
         for (reply, id) in seen.iter().zip(["q1", "q2"]) {
             assert_eq!(reply.event, DELIVERY_REJECTED);
-            assert_eq!(field(reply, "id"), Value::String(id.into()));
-            assert_eq!(field(reply, "reason"), Value::String("down".into()));
+            assert_eq!(field(reply, "id"), Value::string(id));
+            assert_eq!(field(reply, "reason"), Value::string("down"));
         }
     }
 
@@ -709,7 +709,7 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(
             field(&seen[0], "reason"),
-            Value::String("unknown-instance".into())
+            Value::string("unknown-instance")
         );
     }
 }
