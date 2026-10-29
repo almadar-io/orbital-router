@@ -287,13 +287,13 @@ impl Router {
             return true;
         };
         let mut payload = ValueMap::new();
-        payload.insert("instance".to_string(), Value::string(instance.to_string()));
+        payload.insert("instance".into(), Value::string(instance.to_string()));
         payload.insert(
-            "reason".to_string(),
+            "reason".into(),
             Value::string(reason.as_str().to_string()),
         );
         payload.insert(
-            "causalId".to_string(),
+            "causalId".into(),
             causal_id.map_or(Value::Null, |id| Value::string(id.to_string())),
         );
         let envelope = Envelope {
