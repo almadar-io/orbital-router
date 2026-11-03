@@ -8,7 +8,7 @@
 
 </div>
 
-<p align="center"><sub>Part of <a href="https://github.com/almadar-io/orb"><b>Orb</b></a>: the language where the rule is the program. <a href="https://orb.almadar.io">orb.almadar.io</a></sub></p>
+<p align="center"><sub>Part of <a href="https://github.com/almadar-io/orb"><b>Orb</b></a>: a programming language of composable state machines. <a href="https://orb.almadar.io">orb.almadar.io</a></sub></p>
 
 When several Almadar kernel instances run in one host, something has to carry an emit from one to another. `orbital-router` is that host side: the kernel decides what an emit is and judges inbound envelopes; this crate keeps the registry, routes envelopes, holds a bounded mailbox per receiver and tracks which instances are down. Transport stays behind the `Instance` trait.
 
