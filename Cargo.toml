@@ -1,8 +1,8 @@
 [package]
 name = "orbital-router"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+version = "19.0.0"
+edition = "2021"
+license = "MIT"
 description = "The Almadar host-side router: instance registry, bounded per-receiver mailboxes, envelope routing and down detection"
 
 [lib]
@@ -11,8 +11,8 @@ doctest = false
 [dependencies]
 orbital-core-base = { git = "https://github.com/almadar-io/orbital-core", branch = "main" }
 orbital-core-runtime = { git = "https://github.com/almadar-io/orbital-core", branch = "main" }
-parking_lot = { workspace = true }
-thiserror = { workspace = true }
+parking_lot = "0.12"
+thiserror = "1.0"
 
 [dev-dependencies]
-serde_json = { workspace = true }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
