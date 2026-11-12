@@ -150,6 +150,7 @@ impl State {
             payload: refused.payload(),
             causal_id: original.causal_id.clone(),
             hop: original.hop,
+            listen: None,
         };
         if let Err(failed) = self.admit(reply.clone()) {
             self.lose(reply, failed.kind);
@@ -312,6 +313,7 @@ impl Router {
                 str::to_string,
             ),
             hop: 1,
+            listen: None,
         };
         if let Err(failed) = state.admit(envelope.clone()) {
             state.lose(envelope, failed.kind);
@@ -416,6 +418,7 @@ mod tests {
             payload: Value::Null,
             causal_id: "c".to_string(),
             hop: 1,
+            listen: None,
         }
     }
 
