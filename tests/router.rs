@@ -16,6 +16,7 @@ use std::sync::Arc;
 fn program(deployment: Json) -> Json {
     json!({
         "name": "placed",
+        "typeContractVersion": 1,
         "deployment": deployment,
         "orbitals": [
             { "name": "Src", "entity": { "name": "Item", "fields": [{ "name": "id", "type": "string" }] }, "traits": [{
