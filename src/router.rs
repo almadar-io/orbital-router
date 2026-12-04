@@ -5,7 +5,7 @@ use orbital_core_base::envelope::{
 };
 use orbital_core_base::value::{Value, ValueMap};
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// The `from.instance` of every envelope the router itself originates.
@@ -13,21 +13,6 @@ pub const ROUTER_INSTANCE: &str = "router";
 
 /// The built-in event delivered to a child's declared supervisor route when the child goes down.
 pub const INSTANCE_DOWN: &str = "INSTANCE_DOWN";
-
-pub const DEFAULT_MAILBOX_CAPACITY: usize = 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RouterConfig {
-    pub mailbox_capacity: usize,
-}
-
-impl Default for RouterConfig {
-    fn default() -> Self {
-        Self {
-            mailbox_capacity: DEFAULT_MAILBOX_CAPACITY,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownReason {
@@ -72,12 +57,10 @@ pub enum RouterError {
 
 struct Slot {
     instance: Arc<dyn Instance>,
-    mailbox: VecDeque<Envelope>,
     down: Option<DownReason>,
 }
 
 struct State {
-    capacity: usize,
     slots: BTreeMap<String, Slot>,
     supervisors: HashMap<String, InstanceRef>,
     down_counts: HashMap<String, u64>,
@@ -101,43 +84,68 @@ fn router_ref() -> InstanceRef {
 }
 
 impl State {
-    fn admit(&mut self, envelope: Envelope) -> Result<(), DeliverRefusal> {
+    /// The instance `envelope` goes to, or the refusal the router makes itself.
+    fn receiver(&self, envelope: &Envelope) -> Result<Arc<dyn Instance>, DeliverRefusal> {
         if envelope.hop > HOP_CAP {
-            return Err(refusal(DeliverRefusalKind::HopCap, &envelope));
+            return Err(refusal(DeliverRefusalKind::HopCap, envelope));
         }
-        let capacity = self.capacity;
-        let Some(slot) = self.slots.get_mut(&envelope.to.instance) else {
-            return Err(refusal(DeliverRefusalKind::UnknownInstance, &envelope));
+        let Some(slot) = self.slots.get(&envelope.to.instance) else {
+            return Err(refusal(DeliverRefusalKind::UnknownInstance, envelope));
         };
         if slot.down.is_some() {
-            return Err(refusal(DeliverRefusalKind::Down, &envelope));
+            return Err(refusal(DeliverRefusalKind::Down, envelope));
         }
-        if slot.mailbox.len() >= capacity {
-            return Err(refusal(DeliverRefusalKind::MailboxFull, &envelope));
-        }
-        slot.mailbox.push_back(envelope);
-        Ok(())
+        Ok(Arc::clone(&slot.instance))
     }
+}
 
-    fn lose(&mut self, envelope: Envelope, reason: DeliverRefusalKind) {
-        self.lost.push(Lost { envelope, reason });
+type Shared = Arc<Mutex<State>>;
+
+/// Post `envelope` to its receiver's kernel, the receiver's verdict answered back to the sender when it is a refusal.
+fn deliver(state: &Shared, envelope: Envelope) -> Result<Accepted, DeliverRefusal> {
+    let instance = state.lock().receiver(&envelope)?;
+    let (back, original) = (Arc::clone(state), envelope.clone());
+    instance.post_envelope(
+        envelope,
+        Box::new(move |verdict| {
+            if let EnvelopeVerdict::Rejected(refused) = verdict {
+                reject(&back, &original, refused.kind);
+            }
+        }),
+    );
+    Ok(Accepted)
+}
+
+/// Deliver a router-originated `envelope`; one that is itself refused is lost, never answered with another refusal.
+fn deliver_or_lose(state: &Shared, envelope: Envelope) {
+    if let Err(failed) = deliver(state, envelope.clone()) {
+        state.lock().lost.push(Lost {
+            envelope,
+            reason: failed.kind,
+        });
     }
+}
 
-    /// Answer `original`'s sender with a `DELIVERY_REJECTED` envelope. A router-originated envelope that is
-    /// refused is recorded as lost instead: a refusal is never answered with another refusal.
-    fn reject(&mut self, original: &Envelope, reason: DeliverRefusalKind) {
-        if original.from.instance == ROUTER_INSTANCE {
-            self.lose(original.clone(), reason);
-            return;
-        }
-        let refused = DeliveryRefused {
-            id: original.id.clone(),
-            to: original.to.clone(),
-            event: original.event.clone(),
+/// Answer `original`'s sender with a `DELIVERY_REJECTED` envelope. A router-originated envelope that is refused is
+/// recorded as lost instead: a refusal is never answered with another refusal.
+fn reject(state: &Shared, original: &Envelope, reason: DeliverRefusalKind) {
+    if original.from.instance == ROUTER_INSTANCE {
+        state.lock().lost.push(Lost {
+            envelope: original.clone(),
             reason,
-            causal_id: original.causal_id.clone(),
-        };
-        let reply = Envelope {
+        });
+        return;
+    }
+    let refused = DeliveryRefused {
+        id: original.id.clone(),
+        to: original.to.clone(),
+        event: original.event.clone(),
+        reason,
+        causal_id: original.causal_id.clone(),
+    };
+    deliver_or_lose(
+        state,
+        Envelope {
             id: envelope_id(
                 ROUTER_INSTANCE,
                 &format!("{DELIVERY_REJECTED}:{}", original.id),
@@ -151,38 +159,33 @@ impl State {
             causal_id: original.causal_id.clone(),
             hop: original.hop,
             listen: None,
-        };
-        if let Err(failed) = self.admit(reply.clone()) {
-            self.lose(reply, failed.kind);
-        }
-    }
+        },
+    );
 }
 
-/// The registry, the mailboxes and the routing of envelopes between instances. `route` answers a sender's
-/// `Deliver` ask by queueing; `pump` is the caller-driven delivery step.
+/// The registry of instances, their down marks and supervisors. Delivery is the receiving kernel's: `route` posts an
+/// envelope to its receiver's program process (P-058 step 11 W13), whose mailbox orders it, and a refusing verdict comes
+/// back to the sender as `DELIVERY_REJECTED`. The router keeps no mailbox and drives nothing.
 pub struct Router {
-    state: Mutex<State>,
-    pumping: Mutex<()>,
+    state: Shared,
 }
 
 impl Default for Router {
     fn default() -> Self {
-        Self::new(RouterConfig::default())
+        Self::new()
     }
 }
 
 impl Router {
-    pub fn new(config: RouterConfig) -> Self {
+    pub fn new() -> Self {
         Self {
-            state: Mutex::new(State {
-                capacity: config.mailbox_capacity,
+            state: Arc::new(Mutex::new(State {
                 slots: BTreeMap::new(),
                 supervisors: HashMap::new(),
                 down_counts: HashMap::new(),
                 down_log: Vec::new(),
                 lost: Vec::new(),
-            }),
-            pumping: Mutex::new(()),
+            })),
         }
     }
 
@@ -192,28 +195,18 @@ impl Router {
         if state.slots.contains_key(&name) {
             return Err(RouterError::AlreadyRegistered(name));
         }
-        state.slots.insert(
-            name,
-            Slot {
-                instance,
-                mailbox: VecDeque::new(),
-                down: None,
-            },
-        );
+        state.slots.insert(name, Slot { instance, down: None });
         Ok(())
     }
 
-    /// Remove an instance. Its queued envelopes are answered `unknown-instance`; its own supervisor route goes
-    /// with it. A deliberate removal is not a down transition, so no `INSTANCE_DOWN` is delivered.
+    /// Remove an instance; its own supervisor route goes with it. A deliberate removal is not a down transition, so no
+    /// `INSTANCE_DOWN` is delivered.
     pub fn unregister(&self, name: &str) -> bool {
         let mut state = self.state.lock();
-        let Some(slot) = state.slots.remove(name) else {
+        if state.slots.remove(name).is_none() {
             return false;
-        };
-        state.supervisors.remove(name);
-        for envelope in slot.mailbox {
-            state.reject(&envelope, DeliverRefusalKind::UnknownInstance);
         }
+        state.supervisors.remove(name);
         true
     }
 
@@ -225,66 +218,38 @@ impl Router {
             .insert(child.into(), supervisor);
     }
 
-    /// Answer a sender's `Deliver` ask: queue the envelope for its receiver, or refuse it.
+    /// Answer a sender's `Deliver` ask: post the envelope to its receiver's kernel, or refuse it.
     pub fn route(&self, envelope: Envelope) -> Result<Accepted, DeliverRefusal> {
-        self.state.lock().admit(envelope).map(|()| Accepted)
+        deliver(&self.state, envelope)
     }
 
-    /// Deliver every queued envelope once, each receiver's mailbox in FIFO order, receivers by name. A
-    /// `Rejected` verdict is answered to the envelope's sender; envelopes queued during the pump (those
-    /// answers included) wait for the next call. Returns how many envelopes were dispatched.
-    pub fn pump(&self) -> usize {
-        let _turn = self.pumping.lock();
-        let batches: Vec<(Arc<dyn Instance>, Vec<Envelope>)> = {
-            let mut state = self.state.lock();
-            state
-                .slots
-                .values_mut()
-                .filter(|slot| slot.down.is_none() && !slot.mailbox.is_empty())
-                .map(|slot| (slot.instance.clone(), slot.mailbox.drain(..).collect()))
-                .collect()
-        };
-        let mut dispatched = 0;
-        for (instance, envelopes) in batches {
-            for envelope in envelopes {
-                let verdict = instance.dispatch_envelope(envelope.clone());
-                dispatched += 1;
-                if let EnvelopeVerdict::Rejected(refused) = verdict {
-                    self.state.lock().reject(&envelope, refused.kind);
-                }
-            }
-        }
-        dispatched
-    }
-
-    /// Mark a registered instance down. Returns false (and does nothing) for an unknown or already-down
-    /// instance. Otherwise its queued envelopes are answered `down`, the transition is logged, and when a
-    /// supervisor route is registered one `INSTANCE_DOWN` envelope is queued for it. `causal_id` is the causal
-    /// id of the envelope the instance was handling when it died, if the caller knows it.
+    /// Mark a registered instance down. Returns false (and does nothing) for an unknown or already-down instance.
+    /// Otherwise the transition is logged, and when a supervisor route is registered one `INSTANCE_DOWN` envelope is
+    /// delivered to it. `causal_id` is the causal id of the envelope the instance was handling when it died, if the
+    /// caller knows it.
     pub fn mark_down(&self, instance: &str, reason: DownReason, causal_id: Option<&str>) -> bool {
-        let mut state = self.state.lock();
-        let Some(slot) = state.slots.get_mut(instance) else {
-            return false;
+        let (count, supervisor) = {
+            let mut state = self.state.lock();
+            let Some(slot) = state.slots.get_mut(instance) else {
+                return false;
+            };
+            if slot.down.is_some() {
+                return false;
+            }
+            slot.down = Some(reason);
+            let count = {
+                let count = state.down_counts.entry(instance.to_string()).or_insert(0);
+                *count += 1;
+                *count
+            };
+            state.down_log.push(DownRecord {
+                instance: instance.to_string(),
+                reason,
+                causal_id: causal_id.map(str::to_string),
+            });
+            (count, state.supervisors.get(instance).cloned())
         };
-        if slot.down.is_some() {
-            return false;
-        }
-        slot.down = Some(reason);
-        let queued: Vec<Envelope> = slot.mailbox.drain(..).collect();
-        for envelope in &queued {
-            state.reject(envelope, DeliverRefusalKind::Down);
-        }
-        let count = {
-            let count = state.down_counts.entry(instance.to_string()).or_insert(0);
-            *count += 1;
-            *count
-        };
-        state.down_log.push(DownRecord {
-            instance: instance.to_string(),
-            reason,
-            causal_id: causal_id.map(str::to_string),
-        });
-        let Some(supervisor) = state.supervisors.get(instance).cloned() else {
+        let Some(supervisor) = supervisor else {
             return true;
         };
         let mut payload = ValueMap::new();
@@ -297,27 +262,27 @@ impl Router {
             "causalId".into(),
             causal_id.map_or(Value::Null, |id| Value::string(id.to_string())),
         );
-        let envelope = Envelope {
-            id: envelope_id(
-                ROUTER_INSTANCE,
-                &format!("{INSTANCE_DOWN}:{instance}"),
-                count,
-                0,
-            ),
-            from: router_ref(),
-            to: supervisor,
-            event: INSTANCE_DOWN.to_string(),
-            payload: Value::object(payload),
-            causal_id: causal_id.map_or_else(
-                || format!("{ROUTER_INSTANCE}#{instance}#{count}"),
-                str::to_string,
-            ),
-            hop: 1,
-            listen: None,
-        };
-        if let Err(failed) = state.admit(envelope.clone()) {
-            state.lose(envelope, failed.kind);
-        }
+        deliver_or_lose(
+            &self.state,
+            Envelope {
+                id: envelope_id(
+                    ROUTER_INSTANCE,
+                    &format!("{INSTANCE_DOWN}:{instance}"),
+                    count,
+                    0,
+                ),
+                from: router_ref(),
+                to: supervisor,
+                event: INSTANCE_DOWN.to_string(),
+                payload: Value::object(payload),
+                causal_id: causal_id.map_or_else(
+                    || format!("{ROUTER_INSTANCE}#{instance}#{count}"),
+                    str::to_string,
+                ),
+                hop: 1,
+                listen: None,
+            },
+        );
         true
     }
 
@@ -338,14 +303,6 @@ impl Router {
             .is_some_and(|slot| slot.down.is_some())
     }
 
-    pub fn mailbox_len(&self, instance: &str) -> usize {
-        self.state
-            .lock()
-            .slots
-            .get(instance)
-            .map_or(0, |slot| slot.mailbox.len())
-    }
-
     pub fn down_log(&self) -> Vec<DownRecord> {
         self.state.lock().down_log.clone()
     }
@@ -358,6 +315,7 @@ impl Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instance::VerdictTo;
 
     struct Fake {
         name: String,
@@ -388,16 +346,16 @@ mod tests {
             &self.name
         }
 
-        fn dispatch_envelope(&self, envelope: Envelope) -> EnvelopeVerdict {
+        fn post_envelope(&self, envelope: Envelope, verdict: VerdictTo) {
             let id = envelope.id.clone();
             self.seen.lock().push(envelope);
-            match &self.verdict {
+            verdict(match &self.verdict {
                 EnvelopeVerdict::Rejected(refused) => EnvelopeVerdict::Rejected(DeliverRefusal {
                     kind: refused.kind,
                     id,
                 }),
                 other => other.clone(),
-            }
+            });
         }
     }
 
@@ -445,23 +403,10 @@ mod tests {
     }
 
     #[test]
-    fn a_full_mailbox_refuses_and_a_drained_one_accepts_again() {
-        let router = Router::new(RouterConfig {
-            mailbox_capacity: 2,
-        });
-        router.register(Fake::new("web")).unwrap();
+    fn a_routed_envelope_is_posted_to_its_receiver_at_once_with_no_router_queue() {
+        let (router, fakes) = router_with(&["web"]);
         assert_eq!(router.route(envelope("1", "api", "web")), Ok(Accepted));
-        assert_eq!(router.route(envelope("2", "api", "web")), Ok(Accepted));
-        let full = router.route(envelope("3", "api", "web")).unwrap_err();
-        assert_eq!(
-            full,
-            DeliverRefusal {
-                kind: DeliverRefusalKind::MailboxFull,
-                id: "3".to_string()
-            }
-        );
-        assert_eq!(router.pump(), 2);
-        assert_eq!(router.route(envelope("3", "api", "web")), Ok(Accepted));
+        assert_eq!(fakes[0].ids(), ["1"], "the receiver has it before route returns");
     }
 
     #[test]
@@ -505,14 +450,14 @@ mod tests {
 
     #[test]
     fn hop_sixteen_is_accepted_and_seventeen_refused() {
-        let (router, _) = router_with(&["web"]);
+        let (router, fakes) = router_with(&["web"]);
         let mut sixteen = envelope("a", "api", "web");
         sixteen.hop = 16;
         assert_eq!(router.route(sixteen), Ok(Accepted));
         let mut seventeen = envelope("b", "api", "web");
         seventeen.hop = 17;
         assert_eq!(kind_of(router.route(seventeen)), DeliverRefusalKind::HopCap);
-        assert_eq!(router.mailbox_len("web"), 1);
+        assert_eq!(fakes[0].ids(), ["a"]);
     }
 
     #[test]
@@ -526,7 +471,6 @@ mod tests {
             };
             router.route(envelope(id, from, "web")).unwrap();
         }
-        assert_eq!(router.pump(), 5);
         let seen = fakes[0].seen.lock();
         let of = |sender: &str| -> Vec<String> {
             seen.iter()
@@ -536,8 +480,6 @@ mod tests {
         };
         assert_eq!(of("api-a"), ["a1", "a2", "a3"]);
         assert_eq!(of("api-b"), ["b1", "b2"]);
-        drop(seen);
-        assert_eq!(router.pump(), 0, "control: the mailbox is drained");
     }
 
     #[test]
@@ -555,9 +497,6 @@ mod tests {
         router.register(web.clone()).unwrap();
         let original = envelope("m1", "api", "web");
         router.route(original.clone()).unwrap();
-        assert_eq!(router.pump(), 1);
-        assert!(api.ids().is_empty());
-        assert_eq!(router.pump(), 1);
         let seen = api.seen.lock();
         assert_eq!(seen.len(), 1);
         let reply = &seen[0];
@@ -579,6 +518,26 @@ mod tests {
     }
 
     #[test]
+    fn a_receivers_mailbox_full_verdict_returns_to_the_sender_as_mailbox_full() {
+        let router = Router::default();
+        let api = Fake::new("api");
+        router.register(api.clone()).unwrap();
+        router
+            .register(Fake::answering(
+                "web",
+                EnvelopeVerdict::Rejected(DeliverRefusal {
+                    kind: DeliverRefusalKind::MailboxFull,
+                    id: String::new(),
+                }),
+            ))
+            .unwrap();
+        assert_eq!(router.route(envelope("m", "api", "web")), Ok(Accepted));
+        let seen = api.seen.lock();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(field(&seen[0], "reason"), Value::string("mailbox-full"));
+    }
+
+    #[test]
     fn an_accepted_or_duplicate_verdict_answers_nothing() {
         for verdict in [EnvelopeVerdict::Accepted, EnvelopeVerdict::Duplicate] {
             let router = Router::default();
@@ -586,8 +545,6 @@ mod tests {
             router.register(api.clone()).unwrap();
             router.register(Fake::answering("web", verdict)).unwrap();
             router.route(envelope("m", "api", "web")).unwrap();
-            assert_eq!(router.pump(), 1);
-            assert_eq!(router.pump(), 0);
             assert!(api.ids().is_empty());
         }
     }
@@ -604,7 +561,6 @@ mod tests {
         );
         router.register(web).unwrap();
         router.route(envelope("m", "gone", "web")).unwrap();
-        assert_eq!(router.pump(), 1);
         let lost = router.lost();
         assert_eq!(lost.len(), 1);
         assert_eq!(lost[0].reason, DeliverRefusalKind::UnknownInstance);
@@ -624,8 +580,6 @@ mod tests {
         );
         assert!(router.mark_down("web", DownReason::Crashed, Some("c9")));
         assert!(!router.mark_down("web", DownReason::Killed, None));
-        assert_eq!(router.pump(), 1);
-        assert_eq!(router.pump(), 0);
         let sup = &fakes[1];
         let seen = sup.seen.lock();
         assert_eq!(seen.len(), 1);
@@ -644,7 +598,6 @@ mod tests {
         let (router, fakes) = router_with(&["web", "sup"]);
         router.register_supervisor("web", at("sup"));
         router.mark_down("web", DownReason::Unreachable, None);
-        router.pump();
         let seen = fakes[1].seen.lock();
         assert_eq!(field(&seen[0], "causalId"), Value::Null);
         assert_eq!(
@@ -665,7 +618,6 @@ mod tests {
                 causal_id: None
             }]
         );
-        assert_eq!(router.pump(), 0);
         assert!(fakes[1].ids().is_empty());
         assert!(router.lost().is_empty());
         assert!(!router.mark_down("nope", DownReason::Exited, None));
@@ -678,41 +630,20 @@ mod tests {
         router.mark_down("web", DownReason::Crashed, None);
         router.mark_up("web");
         router.mark_down("web", DownReason::Crashed, None);
-        router.pump();
         let ids = fakes[1].ids();
         assert_eq!(ids.len(), 2);
         assert_ne!(ids[0], ids[1]);
     }
 
     #[test]
-    fn queued_envelopes_for_a_downed_instance_are_rejected_down_to_their_senders() {
-        let (router, fakes) = router_with(&["api", "web"]);
-        router.route(envelope("q1", "api", "web")).unwrap();
-        router.route(envelope("q2", "api", "web")).unwrap();
-        router.mark_down("web", DownReason::Killed, None);
-        assert_eq!(router.mailbox_len("web"), 0);
-        assert_eq!(router.pump(), 2);
-        assert!(fakes[1].ids().is_empty(), "the downed instance saw nothing");
-        let seen = fakes[0].seen.lock();
-        assert_eq!(seen.len(), 2);
-        for (reply, id) in seen.iter().zip(["q1", "q2"]) {
-            assert_eq!(reply.event, DELIVERY_REJECTED);
-            assert_eq!(field(reply, "id"), Value::string(id));
-            assert_eq!(field(reply, "reason"), Value::string("down"));
-        }
-    }
-
-    #[test]
-    fn unregistering_answers_queued_envelopes_unknown_instance() {
-        let (router, fakes) = router_with(&["api", "web"]);
-        router.route(envelope("q1", "api", "web")).unwrap();
-        router.unregister("web");
-        router.pump();
-        let seen = fakes[0].seen.lock();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(
-            field(&seen[0], "reason"),
-            Value::string("unknown-instance")
-        );
+    fn a_down_supervisor_loses_the_instance_down_it_cannot_take() {
+        let (router, _) = router_with(&["web", "sup"]);
+        router.register_supervisor("web", at("sup"));
+        router.mark_down("sup", DownReason::Killed, None);
+        router.mark_down("web", DownReason::Crashed, None);
+        let lost = router.lost();
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].envelope.event, INSTANCE_DOWN);
+        assert_eq!(lost[0].reason, DeliverRefusalKind::Down);
     }
 }

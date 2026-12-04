@@ -1,5 +1,5 @@
-// Two real kernels (`api`, `web`) placed by `deployment`; the router answers `api`'s Deliver asks and pumps
-// them into `web`'s kernel.
+// Two real kernels (`api`, `web`) placed by `deployment`; the router answers `api`'s Deliver asks by posting each
+// envelope to `web`'s program process (P-058 step 11 W13: a routed unit is a kernel process).
 
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::envelope::{Envelope, EnvelopeVerdict};
@@ -10,6 +10,7 @@ use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::resumable::{BlockingHost, IoAnswer, IoReply, IoRequest, Progress};
 use orbital_router::{Instance, KernelInstance, Router};
+use std::sync::Mutex;
 use serde_json::{json, Value as Json};
 use std::sync::Arc;
 
@@ -123,16 +124,12 @@ fn web_state(web: &RuntimeKernel) -> String {
 }
 
 #[test]
-fn a_cross_unit_emit_reaches_the_other_kernel_through_the_router() {
+fn a_cross_unit_emit_runs_on_the_other_kernels_program_process_when_routed() {
     let (router, api, store, web) = wired(json!({ "api": ["Src"], "web": ["Dst"] }));
     assert_eq!(web_state(&web), UNTOUCHED);
     let asked = go(&api, &store, &router);
     assert_eq!(asked.len(), 1);
-    assert_eq!(router.mailbox_len("web"), 1);
-    assert_eq!(web_state(&web), UNTOUCHED, "queued, not yet delivered");
-    assert_eq!(router.pump(), 1);
-    assert_eq!(web_state(&web), "got");
-    assert_eq!(router.pump(), 0);
+    assert_eq!(web_state(&web), "got", "the routed envelope ran as a message of web's program process");
 }
 
 #[test]
@@ -140,13 +137,11 @@ fn routing_the_same_envelope_twice_changes_the_receiver_once() {
     let (router, api, store, web) = wired(json!({ "api": ["Src"], "web": ["Dst"] }));
     let asked = go(&api, &store, &router);
     router.route(asked[0].clone()).unwrap();
-    assert_eq!(router.pump(), 2);
     assert_eq!(web_state(&web), "got", "the replay was a Duplicate");
 
     let mut fresh = asked[0].clone();
     fresh.id = "another".to_string();
     router.route(fresh).unwrap();
-    router.pump();
     assert_eq!(web_state(&web), "twice", "control: a new id runs");
 }
 
@@ -154,12 +149,11 @@ fn routing_the_same_envelope_twice_changes_the_receiver_once() {
 fn a_receiver_kernel_verdict_is_what_the_router_acts_on() {
     let (router, api, store, web) = wired(json!({ "api": ["Src"], "web": ["Dst"] }));
     let asked = go(&api, &store, &router);
-    router.pump();
     let instance = KernelInstance::new("web", web);
-    assert_eq!(
-        instance.dispatch_envelope(asked[0].clone()),
-        EnvelopeVerdict::Duplicate
-    );
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let into = Arc::clone(&heard);
+    instance.post_envelope(asked[0].clone(), Box::new(move |verdict| into.lock().unwrap().push(verdict)));
+    assert_eq!(*heard.lock().unwrap(), [EnvelopeVerdict::Duplicate]);
 }
 
 #[test]
@@ -167,16 +161,14 @@ fn control_without_a_deployment_nothing_goes_through_the_router() {
     let (router, api, store, web) = wired(Json::Null);
     let asked = go(&api, &store, &router);
     assert!(asked.is_empty());
-    assert_eq!(router.mailbox_len("web"), 0);
-    assert_eq!(router.pump(), 0);
     assert_eq!(web_state(&web), UNTOUCHED, "the web kernel is untouched");
 }
 
 #[test]
 fn control_one_unit_deployment_keeps_the_emit_local() {
-    let (router, api, store, _) = wired(json!({ "api": ["Src", "Dst"] }));
+    let (router, api, store, web) = wired(json!({ "api": ["Src", "Dst"] }));
     let asked = go(&api, &store, &router);
     assert!(asked.is_empty());
     assert_eq!(api.snapshot_trait("Receiver", None).state, "got");
-    assert_eq!(router.pump(), 0);
+    assert_eq!(web_state(&web), UNTOUCHED);
 }

@@ -2,7 +2,7 @@
 
 # orbital-router
 
-**The host-side router: instance registry, bounded mailboxes, envelope routing and down detection.**
+**The host-side router: instance registry, envelope routing and down detection.**
 
 [![CI](https://github.com/almadar-io/orbital-router/actions/workflows/ci.yml/badge.svg)](https://github.com/almadar-io/orbital-router/actions/workflows/ci.yml) [![License: BUSL-1.1](https://img.shields.io/badge/license-BUSL--1.1-blue)](LICENSE)
 
@@ -10,7 +10,7 @@
 
 <p align="center"><sub>Part of <a href="https://github.com/almadar-io/orb"><b>Orb</b></a>: a programming language of composable state machines. <a href="https://orb.almadar.io">orb.almadar.io</a></sub></p>
 
-When several Almadar kernel instances run in one host, something has to carry an emit from one to another. `orbital-router` is that host side: the kernel decides what an emit is and judges inbound envelopes; this crate keeps the registry, routes envelopes, holds a bounded mailbox per receiver and tracks which instances are down. Transport stays behind the `Instance` trait.
+When several Almadar kernel instances run in one host, something has to carry an emit from one to another. `orbital-router` is that host side: the kernel decides what an emit is and judges inbound envelopes; this crate keeps the registry, posts each envelope to its receiver's kernel, where it is a message of that unit's program process (the kernel's mailbox orders it and bounds it), and tracks which instances are down. Transport stays behind the `Instance` trait.
 
 ## Where this fits
 
@@ -34,10 +34,9 @@ cargo test
 
 | Item | Role |
 |---|---|
-| `Router`, `RouterConfig` | The registry and delivery: `register`, `unregister`, `register_supervisor`, `route`, `pump`, `mark_down`, `mark_up`, `is_down`, `mailbox_len`, `down_log`, `lost` |
-| `Instance`, `KernelInstance` | The seam a transport implements; `KernelInstance` wraps an in-process `RuntimeKernel` |
+| `Router` | The registry and delivery: `register`, `unregister`, `register_supervisor`, `route`, `mark_down`, `mark_up`, `is_down`, `down_log`, `lost` |
+| `Instance`, `KernelInstance`, `VerdictTo` | The seam a transport implements (`post_envelope`, the receiver's verdict back through `VerdictTo`); `KernelInstance` wraps an in-process `RuntimeKernel`, served on the calling thread when no host serves it |
 | `DownReason`, `DownRecord`, `Lost`, `RouterError` | Why an instance is down (`Crashed`, `Killed`, `Unreachable`, `Exited`), the record kept of it, and envelopes that could not be delivered or answered |
-| `DEFAULT_MAILBOX_CAPACITY` | 1024 envelopes per receiver, set through `RouterConfig` |
 | `ROUTER_INSTANCE`, `INSTANCE_DOWN` | The router's own sender name (`"router"`) and the event it sends when a receiver is down |
 
 The code is in `src/router.rs` and `src/instance.rs`; tests are in `tests/router.rs`.
