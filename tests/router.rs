@@ -59,6 +59,7 @@ fn kernel(program: &Json, unit: &str) -> (Arc<RuntimeKernel>, Arc<dyn EntitySour
 fn go(api: &RuntimeKernel, store: &Arc<dyn EntitySource>, router: &Router) -> Vec<Envelope> {
     let mut asked = Vec::new();
     let mut progress = api
+        .program_turn()
         .start_dispatch("Sender", None, "GO", Value::Null, None, None)
         .unwrap();
     loop {
@@ -120,7 +121,7 @@ fn wired(
 const UNTOUCHED: &str = "";
 
 fn web_state(web: &RuntimeKernel) -> String {
-    web.snapshot_trait("Receiver", None).state
+    web.program_turn().snapshot_trait("Receiver", None).state
 }
 
 #[test]
@@ -169,6 +170,6 @@ fn control_one_unit_deployment_keeps_the_emit_local() {
     let (router, api, store, web) = wired(json!({ "api": ["Src", "Dst"] }));
     let asked = go(&api, &store, &router);
     assert!(asked.is_empty());
-    assert_eq!(api.snapshot_trait("Receiver", None).state, "got");
+    assert_eq!(api.program_turn().snapshot_trait("Receiver", None).state, "got");
     assert_eq!(web_state(&web), UNTOUCHED);
 }
