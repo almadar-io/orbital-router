@@ -52,7 +52,7 @@ fn kernel(program: &Json, unit: &str) -> (Arc<RuntimeKernel>, Arc<dyn EntitySour
     kernel
         .register_schema(serde_json::from_value::<OrbitalSchema>(program.clone()).unwrap())
         .unwrap();
-    (Arc::new(kernel), store)
+    (kernel, store)
 }
 
 /// Run `Sender.GO` on `api`, answering each Deliver ask with the router. Returns the envelopes it asked for.
