@@ -158,6 +158,7 @@ fn reject(state: &Shared, original: &Envelope, reason: DeliverRefusalKind) {
             payload: refused.payload(),
             causal_id: original.causal_id.clone(),
             hop: original.hop,
+            seq: 0,
             listen: None,
         },
     );
@@ -280,6 +281,7 @@ impl Router {
                     str::to_string,
                 ),
                 hop: 1,
+                seq: count,
                 listen: None,
             },
         );
@@ -376,6 +378,7 @@ mod tests {
             payload: Value::Null,
             causal_id: "c".to_string(),
             hop: 1,
+            seq: 0,
             listen: None,
         }
     }
