@@ -2,7 +2,7 @@
 name = "orbital-router"
 version = "19.0.0"
 edition = "2021"
-license = "FSL-1.1-ALv2"
+license = "MIT"
 description = "The Almadar host-side router: instance registry, bounded per-receiver mailboxes, envelope routing and down detection"
 
 [lib]
