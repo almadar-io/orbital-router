@@ -1,15 +1,16 @@
 // Two real kernels (`api`, `web`) placed by `deployment`; the router answers `api`'s Deliver asks by posting each
 // envelope to `web`'s program process (P-058 step 11 W13: a routed unit is a kernel process).
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::envelope::{Envelope, EnvelopeVerdict};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::config::KernelConfig;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
-use orbital_core_runtime::kernel::RuntimeKernel;
-use orbital_core_runtime::resumable::{BlockingHost, IoAnswer, IoReply, IoRequest, Progress};
+use orbital_core_runtime::kernel::viewer_dispatch::{event_start, PostTo, ViewerDispatch};
+use orbital_core_runtime::kernel::{Answering, RuntimeKernel};
+use orbital_core_runtime::os_host::completion::{CompletionAnswerer, KernelCompletionSink, OsCompletionSink as _};
+use orbital_core_runtime::resumable::{BlockingHost, DispatchError, DispatchOutcomes, IoAnswer, IoRequest, LaterDone};
 use orbital_router::{Instance, KernelInstance, Router};
 use std::sync::Mutex;
 use serde_json::{json, Value as Json};
@@ -56,51 +57,46 @@ fn kernel(program: &Json, unit: &str) -> (Arc<RuntimeKernel>, Arc<dyn EntitySour
     (kernel, store)
 }
 
-/// Run `Sender.GO` on `api`, answering each Deliver ask with the router. Returns the envelopes it asked for.
-fn go(api: &RuntimeKernel, store: &Arc<dyn EntitySource>, router: &Router) -> Vec<Envelope> {
-    let mut asked = Vec::new();
-    let mut progress = api
-        .program_turn()
-        .start_dispatch("Sender", None, "GO", Value::Null, None, None)
-        .unwrap();
-    loop {
-        match progress {
-            Progress::Done(_) => return asked,
-            Progress::Await {
-                continuation,
-                requests,
-            } => {
-                let replies = requests
-                    .iter()
-                    .map(|pending| {
-                        let answer = match &pending.request {
-                            IoRequest::Deliver { envelope, .. } => {
-                                asked.push(envelope.clone());
-                                IoAnswer::Deliver(router.route(envelope.clone()))
-                            }
-                            other => BlockingHost {
-                                source: store.as_ref(),
-                                service: None,
-                                substrate: None,
-                            }
-                            .answer(other),
-                        };
-                        IoReply {
-                            id: pending.id,
-                            answer,
-                        }
-                    })
-                    .collect();
-                progress = api.resume(continuation, replies).unwrap();
+/// Answers each Deliver ask with the router, recording the envelope, and every other ask from the store.
+struct Routed {
+    store: Arc<dyn EntitySource>,
+    router: Arc<Router>,
+    asked: Arc<Mutex<Vec<Envelope>>>,
+}
+
+impl CompletionAnswerer for Routed {
+    fn answer(&self, _: &Answering, request: &IoRequest) -> IoAnswer {
+        match request {
+            IoRequest::Deliver { envelope, .. } => {
+                self.asked.lock().unwrap().push(envelope.clone());
+                IoAnswer::Deliver(self.router.route(envelope.clone()))
             }
+            other => BlockingHost { source: self.store.as_ref(), service: None, substrate: None }.answer(other),
         }
     }
+
+    fn start_later(&self, _: &RuntimeKernel, ask: &Answering, request: &IoRequest, done: LaterDone) {
+        done(self.answer(ask, request));
+    }
+}
+
+/// Run `Sender.GO` on `api`. Returns the envelopes it asked the router to deliver.
+fn go(api: &Arc<RuntimeKernel>, store: &Arc<dyn EntitySource>, router: &Arc<Router>) -> Vec<Envelope> {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let answerer = Arc::new(Routed { store: store.clone(), router: router.clone(), asked: asked.clone() });
+    let done = Arc::new(|_: &_, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
+    let sink = Arc::new(KernelCompletionSink::new(api.clone(), answerer, done));
+    Arc::clone(&sink).attached();
+    let start = event_start("Sender".to_string(), None, "GO".to_string(), Value::Null, None, None, None);
+    api.program_turn().post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().unwrap();
+    let asked = asked.lock().unwrap().clone();
+    asked
 }
 
 fn wired(
     deployment: Json,
 ) -> (
-    Router,
+    Arc<Router>,
     Arc<RuntimeKernel>,
     Arc<dyn EntitySource>,
     Arc<RuntimeKernel>,
@@ -108,7 +104,7 @@ fn wired(
     let program = program(deployment);
     let (api, store) = kernel(&program, "api");
     let (web, _) = kernel(&program, "web");
-    let router = Router::default();
+    let router = Arc::new(Router::default());
     router
         .register(Arc::new(KernelInstance::new("api", api.clone())))
         .unwrap();
