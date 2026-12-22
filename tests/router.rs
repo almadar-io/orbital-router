@@ -46,10 +46,8 @@ fn program(deployment: Json) -> Json {
 
 fn kernel(program: &Json, unit: &str) -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
-    let config = KernelConfig {
-        unit: Some(unit.to_string()),
-        ..KernelConfig::default()
-    };
+    let mut config = KernelConfig::default();
+    config.unit = Some(unit.to_string());
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel
         .register_schema(serde_json::from_value::<OrbitalSchema>(program.clone()).unwrap())
