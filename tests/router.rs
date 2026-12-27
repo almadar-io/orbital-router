@@ -44,9 +44,9 @@ fn program(deployment: Json) -> Json {
     })
 }
 
-fn kernel(program: &Json, unit: &str) -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
+fn kernel(program: &Json, unit: &str, scheduler: orbital_core_runtime::config::HostScheduler) -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
-    let mut config = KernelConfig::new(orbital_core_runtime::config::HostScheduler::CallingThread);
+    let mut config = KernelConfig::new(scheduler);
     config.unit = Some(unit.to_string());
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel
@@ -100,8 +100,8 @@ fn wired(
     Arc<RuntimeKernel>,
 ) {
     let program = program(deployment);
-    let (api, store) = kernel(&program, "api");
-    let (web, _) = kernel(&program, "web");
+    let (api, store) = kernel(&program, "api", orbital_core_runtime::config::HostScheduler::Threads);
+    let (web, _) = kernel(&program, "web", orbital_core_runtime::config::HostScheduler::CallingThread);
     let router = Arc::new(Router::default());
     router
         .register(Arc::new(KernelInstance::new("api", api.clone())))
