@@ -46,7 +46,7 @@ fn program(deployment: Json) -> Json {
 
 fn kernel(program: &Json, unit: &str) -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
-    let mut config = KernelConfig::default();
+    let mut config = KernelConfig::new(orbital_core_runtime::config::HostScheduler::CallingThread);
     config.unit = Some(unit.to_string());
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel
